@@ -29,6 +29,7 @@ from mcp.types import (
 )
 from mcp.types import (
     INVALID_PARAMS,
+    INVALID_REQUEST,
     URL_ELICITATION_REQUIRED,
     CallToolResult,
     GetPromptResult,
@@ -2788,9 +2789,12 @@ class TestMCPServerManager:
         assert result.content == [TextContent(type="text", text="MCPError: upstream refused")]
 
     @pytest.mark.asyncio
-    async def test_call_non_passthrough_does_not_opt_into_raise_on_error(self):
-        """Non-client-forwarded auth types keep the default call_tool masking (raise_on_error stays
-        off), so this relay is scoped to the pass-through modes and cannot regress api_key/OBO calls."""
+    async def test_call_non_passthrough_preserves_error_masking(self):
+        """Non-client-forwarded auth types keep the default call_tool masking. The branch opts into
+        raise_on_error so an expired upstream session can be dropped, re-initialized and retried
+        once, but any other failure still degrades to the same isError result instead of raising."""
+        from litellm.mcp_client.client import MCPClient
+
         server = MCPServer(
             server_id="ak-call",
             name="ak-call-server",
@@ -2801,7 +2805,8 @@ class TestMCPServerManager:
         )
         manager = MCPServerManager()
         mock_client = AsyncMock()
-        mock_client.call_tool = AsyncMock(return_value=CallToolResult(content=[], isError=False))
+        mock_client.call_tool = AsyncMock(side_effect=ValueError("tool blew up"))
+        mock_client.error_tool_result = lambda exc: MCPClient.error_tool_result(exc)
         manager.create_mcp_client = AsyncMock(return_value=mock_client)
 
         result = await manager._call_regular_mcp_tool(
@@ -2816,8 +2821,8 @@ class TestMCPServerManager:
             proxy_logging_obj=None,
         )
 
-        assert result.is_error is False
-        assert mock_client.call_tool.call_args.kwargs.get("raise_on_error") is not True
+        assert result.is_error is True
+        assert mock_client.call_tool.await_count == 1
 
     def _token_exchange_server(self, server_id: str) -> "MCPServer":
         return MCPServer(
@@ -7889,6 +7894,7 @@ class TestMCPServerManager:
         async def mock_call_tool(
             params,
             host_progress_callback=None,
+            raise_on_error=False,
             allow_input_required=False,
             persistent_session: PersistentMCPSession | None = None,
         ):
@@ -12735,6 +12741,100 @@ class TestOBOCallToolRetry:
         assert first.persistent_sessions == [persistent_session]
 
     @pytest.mark.asyncio
+    async def test_expired_upstream_session_drops_the_dead_session_and_retries_once(self):
+        """An upstream that forgot the persistent session answers a sessioned request with HTTP 404,
+        which the SDK surfaces as MCPError(INVALID_REQUEST, 'Session terminated'). The MCP spec
+        requires starting a new session, so the dead session is dropped and the call retried once on
+        a freshly initialized one; no credential invalidation runs because nothing failed auth."""
+        manager = self._manager()
+        success: Final = CallToolResult(content=[], isError=False)
+        expired: Final = MCPError(code=INVALID_REQUEST, message="Session terminated")
+        first: Final = _RetryFakeClient(raises=expired)
+        retry: Final = _RetryFakeClient(result=success)
+        persistent_session: Final = MagicMock()
+        manager._upstream_sessions = {("gw-1", "obo-srv"): persistent_session}
+        manager.create_mcp_client = AsyncMock(return_value=retry)
+
+        result = await manager._obo_call_tool_with_retry(
+            client=first,
+            call_tool_params=MagicMock(),
+            host_progress_callback=None,
+            mcp_server=_obo_server(),
+            server_auth_header=None,
+            extra_headers=None,
+            stdio_env=None,
+            subject_token="caller-jwt",
+            user_api_key_auth=None,
+            persistent_session=persistent_session,
+        )
+
+        assert result is success
+        manager._cred_provider.invalidate_credentials.assert_not_awaited()
+        assert ("gw-1", "obo-srv") not in manager._upstream_sessions
+        manager.create_mcp_client.assert_awaited_once()
+        assert first.attempts == 1 and retry.attempts == 1
+
+    @pytest.mark.asyncio
+    async def test_jsonrpc_session_not_found_drops_the_dead_session_and_retries_once(self):
+        """Servers that answer 200 with a JSON-RPC -32001 'Session not found' error instead of an
+        HTTP 404 get the same re-initialize-and-retry-once handling."""
+        manager = self._manager()
+        success: Final = CallToolResult(content=[], isError=False)
+        expired: Final = MCPError(code=-32001, message="Session not found")
+        first: Final = _RetryFakeClient(raises=expired)
+        retry: Final = _RetryFakeClient(result=success)
+        persistent_session: Final = MagicMock()
+        manager._upstream_sessions = {("gw-1", "obo-srv"): persistent_session}
+        manager.create_mcp_client = AsyncMock(return_value=retry)
+
+        result = await manager._obo_call_tool_with_retry(
+            client=first,
+            call_tool_params=MagicMock(),
+            host_progress_callback=None,
+            mcp_server=_obo_server(),
+            server_auth_header=None,
+            extra_headers=None,
+            stdio_env=None,
+            subject_token="caller-jwt",
+            user_api_key_auth=None,
+            persistent_session=persistent_session,
+        )
+
+        assert result is success
+        manager._cred_provider.invalidate_credentials.assert_not_awaited()
+        assert ("gw-1", "obo-srv") not in manager._upstream_sessions
+        assert first.attempts == 1 and retry.attempts == 1
+
+    @pytest.mark.asyncio
+    async def test_other_mcp_error_does_not_retry_or_drop_the_session(self):
+        """An unrelated INVALID_REQUEST (a genuinely malformed call, not an expired session) keeps
+        the usual isError degradation: no retry, no session drop."""
+        manager = self._manager()
+        first: Final = _RetryFakeClient(raises=MCPError(code=INVALID_REQUEST, message="bad request"))
+        persistent_session: Final = MagicMock()
+        manager._upstream_sessions = {("gw-1", "obo-srv"): persistent_session}
+        manager.create_mcp_client = AsyncMock()
+
+        result = await manager._obo_call_tool_with_retry(
+            client=first,
+            call_tool_params=MagicMock(),
+            host_progress_callback=None,
+            mcp_server=_obo_server(),
+            server_auth_header=None,
+            extra_headers=None,
+            stdio_env=None,
+            subject_token="caller-jwt",
+            user_api_key_auth=None,
+            persistent_session=persistent_session,
+        )
+
+        assert result.is_error is True
+        manager._cred_provider.invalidate_credentials.assert_not_awaited()
+        manager.create_mcp_client.assert_not_awaited()
+        assert ("gw-1", "obo-srv") in manager._upstream_sessions
+        assert first.attempts == 1
+
+    @pytest.mark.asyncio
     async def test_upstream_401_on_id_jag_evicts_the_cached_bearer_and_retries(self):
         """The retry path must invalidate the ID-JAG leg-2 bearer too: without eviction the rebuilt
         client resolves the same rejected token from the cache and the retry 401s identically."""
@@ -13106,6 +13206,78 @@ class TestOBOConcurrencyLimit:
 
         assert len(sessions_seen) == 2 and None not in sessions_seen, sessions_seen
         assert sessions_seen[0] is sessions_seen[1], "OBO calls in one gateway session must share one upstream session"
+
+
+class TestExpiredUpstreamSessionRetry:
+    """An upstream that forgot the persistent session (HTTP 404 to a sessioned request, per the MCP
+    spec's re-initialization rule) gets the dead session dropped and the call retried once on a
+    freshly initialized session, on the default call path too, so later calls stop failing."""
+
+    @pytest.mark.asyncio
+    async def test_default_path_reinitializes_and_retries_once(self, _active_mcp_request_context: None) -> None:
+        server: Final = MCPServer(
+            server_id="plain-stateful",
+            name="plain",
+            url="https://upstream.example/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.none,
+        )
+        sessions_seen: Final[list[object]] = []
+
+        class _FlakyClient:
+            def __init__(self, error: MCPError | None = None) -> None:
+                self._error = error
+                self.attempts = 0
+
+            async def discovery_auth_fingerprint(self) -> str:
+                return "same-token"
+
+            def session_settings(self) -> tuple[MCPTransport, MCPUpstreamProtocol, float, bool, bool, bool]:
+                return (MCPTransport.http, "2025-06-18", 30.0, False, False, False)
+
+            def open_persistent_session(
+                self,
+                admission: Callable[[], contextlib.AbstractAsyncContextManager[None]] | None = None,
+            ) -> SimpleNamespace:
+                return SimpleNamespace(closed=False, reusable=True, close=lambda: None)
+
+            async def call_tool(
+                self,
+                params: MCPCallToolRequestParams,
+                host_progress_callback: Callable[..., Awaitable[None]] | None = None,
+                raise_on_error: bool = False,
+                allow_input_required: bool = False,
+                persistent_session: PersistentMCPSession | None = None,
+            ) -> CallToolResult:
+                self.attempts += 1
+                sessions_seen.append(persistent_session)
+                if self._error is not None:
+                    raise self._error
+                return CallToolResult(content=[], isError=False)
+
+        first_client: Final = _FlakyClient(MCPError(code=INVALID_REQUEST, message="Session terminated"))
+        retry_client: Final = _FlakyClient()
+        manager: Final = MCPServerManager()
+        manager.create_mcp_client = AsyncMock(side_effect=[first_client, retry_client])
+        manager.track_gateway_session("gateway-1")
+
+        result: Final = await manager._call_regular_mcp_tool(
+            mcp_server=server,
+            original_tool_name="select_project",
+            arguments={},
+            tasks=[],
+            mcp_auth_header=None,
+            mcp_server_auth_headers=None,
+            oauth2_headers=None,
+            raw_headers={"mcp-session-id": "gateway-1"},
+            proxy_logging_obj=None,
+        )
+
+        assert result.is_error is False
+        assert first_client.attempts == 1 and retry_client.attempts == 1
+        assert manager.create_mcp_client.await_count == 2
+        assert len(sessions_seen) == 2 and None not in sessions_seen
+        assert sessions_seen[0] is not sessions_seen[1], "the retry must run on a freshly initialized upstream session"
 
 
 class TestOBOEndpointDiscovery:

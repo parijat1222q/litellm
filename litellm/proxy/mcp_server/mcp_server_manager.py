@@ -80,6 +80,7 @@ from litellm.mcp_client.client import (
     MCPClient,
     PersistentMCPSession,
     UpstreamSessionClosedError,
+    is_upstream_session_expired_error,
     strip_auth_scheme,
     to_basic_credentials,
 )
@@ -6918,12 +6919,18 @@ class MCPServerManager:
             if is_url_elicitation_required(exc):
                 raise
             auth_failure: Final = _extract_upstream_auth_failure(exc)
-            if auth_failure is None and not isinstance(exc, UpstreamSessionClosedError):
+            session_expired: Final = is_upstream_session_expired_error(exc)
+            if auth_failure is None and not isinstance(exc, UpstreamSessionClosedError) and not session_expired:
                 return MCPClient.error_tool_result(exc)
             if auth_failure is not None:
                 spec: Final = to_server_spec(mcp_server)
                 if spec is not None:
                     await self._cred_provider.invalidate_credentials(to_subject(user_api_key_auth, subject_token), spec)
+            if auth_failure is not None or session_expired:
+                # The upstream forgot the persistent session (HTTP 404 to a sessioned
+                # request, per the MCP spec's re-initialization rule, or a JSON-RPC
+                # -32001), so it must not serve the retry: drop it and let
+                # _upstream_session_for open a freshly initialized one below.
                 self._drop_upstream_session(persistent_session)
             retry_client: Final = await self.create_mcp_client(
                 server=mcp_server,
@@ -7130,14 +7137,69 @@ class MCPServerManager:
             server_label: Final = mcp_server.name or mcp_server.server_name or mcp_server.alias or ""
 
             async def _call_tool_via_client(client: MCPClient, params: MCPCallToolRequestParams):
-                async with self._outbound_limit(mcp_server, persistent_session):
-                    if not relays_upstream_auth and not managed_per_user:
-                        return await client.call_tool(
-                            params,
-                            host_progress_callback=host_progress_callback,
-                            allow_input_required=allow_input_required,
-                            persistent_session=persistent_session,
+                if not relays_upstream_auth and not managed_per_user:
+                    try:
+                        async with self._outbound_limit(mcp_server, persistent_session):
+                            return await client.call_tool(
+                                params,
+                                host_progress_callback=host_progress_callback,
+                                raise_on_error=True,
+                                allow_input_required=allow_input_required,
+                                persistent_session=persistent_session,
+                            )
+                    except Exception as e:
+                        if is_url_elicitation_required(e):
+                            raise
+                        if not is_upstream_session_expired_error(e):
+                            # Same graceful isError degradation this branch always produced;
+                            # raise_on_error demotes the client-layer log to debug, so the
+                            # failure is logged here to keep the outage visible.
+                            verbose_logger.error(
+                                "MCP client tool call '%s' failed against %s (%s)",
+                                params.name,
+                                server_label,
+                                type(e).__name__,
+                            )
+                            return client.error_tool_result(e)
+                    # The upstream forgot the persistent session (HTTP 404 to a sessioned
+                    # request, or a JSON-RPC -32001). The MCP spec requires starting a new
+                    # session, so drop the dead one and retry once on a freshly initialized
+                    # session; a retry failure degrades to the usual isError result.
+                    verbose_logger.info(
+                        "Upstream MCP session for %s expired; re-initializing and retrying once",
+                        server_label,
+                    )
+                    self._drop_upstream_session(persistent_session)
+                    retry_client: Final = await self.create_mcp_client(
+                        server=mcp_server,
+                        mcp_auth_header=server_auth_header,
+                        extra_headers=extra_headers,
+                        stdio_env=stdio_env,
+                        subject_token=subject_token,
+                        user_api_key_auth=user_api_key_auth,
+                        raw_headers=raw_headers,
+                        client_ip=client_ip,
+                    )
+                    retry_persistent_session: Final = await self._upstream_session_for(retry_client, mcp_server, raw_headers)
+                    try:
+                        async with self._outbound_limit(mcp_server, retry_persistent_session):
+                            return await retry_client.call_tool(
+                                params,
+                                host_progress_callback=host_progress_callback,
+                                allow_input_required=allow_input_required,
+                                persistent_session=retry_persistent_session,
+                            )
+                    except Exception as retry_error:
+                        if is_url_elicitation_required(retry_error):
+                            raise
+                        verbose_logger.error(
+                            "MCP client tool call '%s' failed against %s after session re-initialization (%s)",
+                            params.name,
+                            server_label,
+                            type(retry_error).__name__,
                         )
+                        return retry_client.error_tool_result(retry_error)
+                async with self._outbound_limit(mcp_server, persistent_session):
                     # The client-forwarded modes carry the caller's own upstream token, so an upstream
                     # 401 (expired/invalid token) is the caller's to resolve: relay it as
                     # MCPUpstreamAuthError so single-server REST callers turn it into a 401 +

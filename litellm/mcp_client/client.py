@@ -55,6 +55,7 @@ class _SessionCallbackMap(TypedDict):
 
 from mcp.types import (
     CONNECTION_CLOSED,
+    INVALID_REQUEST,
     METHOD_NOT_FOUND,
     REQUEST_TIMEOUT,
     CacheableResult,
@@ -1774,6 +1775,29 @@ async def _await_persistent_operation(operation: Awaitable[object], result: asyn
 class UpstreamSessionClosedError(RuntimeError):
     def __init__(self) -> None:
         super().__init__("upstream MCP session closed")
+
+
+_JSONRPC_SESSION_NOT_FOUND_CODE: Final = -32001
+
+
+def is_upstream_session_expired_error(exc: BaseException) -> bool:
+    """True when the upstream reported the persistent MCP session as gone.
+
+    Per the MCP spec (Streamable HTTP, Session Management), a server that has
+    forgotten a session answers a request carrying its ``Mcp-Session-Id`` with
+    HTTP 404, and the client MUST start a new session. The SDK surfaces that
+    404 as ``MCPError(INVALID_REQUEST, "Session terminated")``; some servers
+    instead answer 200 with a JSON-RPC ``-32001`` ("Session not found") error.
+    """
+    if not isinstance(exc, MCPError):
+        return False
+    error: Final = getattr(exc, "error", None)
+    if error is None:
+        return False
+    message: Final = (getattr(error, "message", "") or "").lower()
+    return (error.code == INVALID_REQUEST and message == "session terminated") or (
+        error.code == _JSONRPC_SESSION_NOT_FOUND_CODE and "session not found" in message
+    )
 
 
 class PersistentMCPSession:
