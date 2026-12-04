@@ -1380,9 +1380,12 @@ class UnifiedLLMGuardrails(CustomLogger):
                 if end_of_stream_only:
                     if not buffer_until_moderated:
                         endpoint_translation = mappings[CallTypes(call_type)]()
-                        stream_has_ended = hasattr(
-                            endpoint_translation, "_check_streaming_has_ended"
-                        ) and endpoint_translation._check_streaming_has_ended(responses_so_far)
+                        # Probe only the new chunk. Once an earlier chunk ends
+                        # the stream it lands in pending_end_of_stream_items,
+                        # and the condition below keeps holding every chunk
+                        # after it, so re-scanning responses_so_far here only
+                        # made each chunk O(n) of synchronous event-loop work.
+                        stream_has_ended = _ends_stream(endpoint_translation, item)
                         if (
                             pending_end_of_stream_items
                             or stream_has_ended

@@ -934,6 +934,21 @@ class TestUnifiedLLMGuardrails:
             assert result.pages[0].markdown == "Some text"
 
 
+class _EndOfStreamPassthroughGuardrail(CustomGuardrail):
+    """Block-only guardrail that selects the end_of_stream_only path."""
+
+    def __init__(self):
+        super().__init__(guardrail_name="end-of-stream-passthrough-guardrail")
+        self.streaming_end_of_stream_only = True
+        self.guardrail_config = {}
+
+    def should_run_guardrail(self, data, event_type):  # type: ignore[override]
+        return True
+
+    async def apply_guardrail(self, inputs, request_data, input_type, **kwargs):
+        return inputs
+
+
 class _StreamingTextGuardrail(CustomGuardrail):
     """Guardrail whose apply_guardrail rewrites (uppercases) response text.
 
@@ -1178,6 +1193,38 @@ class TestStreamingTransform:
         non_empty = [i for i in out if _delta_text(i)]
         assert len(non_empty) == 1
         assert _delta_text(non_empty[0]) == "HELLO WORLD"
+        assert out[-1].choices[0].finish_reason == "stop"
+
+    @pytest.mark.asyncio
+    async def test_end_of_stream_only_probes_only_the_new_chunk(self, monkeypatch):
+        """The end_of_stream_only passthrough must not probe the whole
+        responses_so_far list on every chunk: that made a long stream O(n^2)
+        of synchronous work on the event loop and pinned the proxy at 100%
+        CPU. Only the new chunk is probed; everything after the finish stays
+        held through pending_end_of_stream_items as before."""
+        guardrail = _EndOfStreamPassthroughGuardrail()
+
+        probed_sizes = []
+        original = OpenAIChatCompletionsHandler._check_streaming_has_ended
+
+        def _spy(self, responses_so_far):
+            probed_sizes.append(len(responses_so_far))
+            return original(self, responses_so_far)
+
+        monkeypatch.setattr(
+            OpenAIChatCompletionsHandler, "_check_streaming_has_ended", _spy
+        )
+
+        chunks = [_stream_chunk(f"chunk {i} ") for i in range(50)]
+        chunks.append(_stream_chunk("", finish_reason="stop"))
+
+        out = await _drive_stream(UnifiedLLMGuardrails(), guardrail, chunks)
+
+        assert probed_sizes, "the handler should be probed once per chunk"
+        assert all(size == 1 for size in probed_sizes), probed_sizes
+        assert "".join(_delta_text(i) for i in out) == "".join(
+            f"chunk {i} " for i in range(50)
+        )
         assert out[-1].choices[0].finish_reason == "stop"
 
     @pytest.mark.asyncio
